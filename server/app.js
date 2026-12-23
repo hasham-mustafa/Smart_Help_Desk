@@ -1,6 +1,8 @@
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
+const authRoutes = require('./routes/authRoutes');
+const ticketRoutes = require('./routes/ticketRoutes');
 
 const app = express();
 
@@ -32,6 +34,9 @@ app.get('/api/health', (req, res) => {
     });
 });
 
+app.use('/api/auth', authRoutes);
+app.use('/api/tickets', ticketRoutes);
+
 // Handle undefined routes
 app.use((req, res) => {
     res.status(404).json({
@@ -44,9 +49,16 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
     console.error(err);
 
-    res.status(err.status || 500).json({
+    const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 600
+        ? err.status
+        : 500;
+    const message = status >= 500
+        ? 'Internal Server Error'
+        : err.message || 'Request failed';
+
+    res.status(status).json({
         success: false,
-        message: err.message || 'Internal Server Error'
+        message
     });
 });
 
