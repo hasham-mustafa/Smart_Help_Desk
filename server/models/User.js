@@ -45,6 +45,15 @@ module.exports = (sequelize) => {
         isActive: {
             type: DataTypes.BOOLEAN,
             defaultValue: true
+        },
+
+        registrationStatus: {
+            type: DataTypes.STRING(20),
+            allowNull: false,
+            defaultValue: 'Approved',
+            validate: {
+                isIn: [['Pending', 'Approved']]
+            }
         }
     }, {
         tableName: 'users',

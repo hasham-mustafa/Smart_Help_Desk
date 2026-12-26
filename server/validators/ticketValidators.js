@@ -46,7 +46,11 @@ const ticketQuerySchema = Joi.object({
     limit: Joi.number().integer().min(1).max(100).default(20),
     search: Joi.string().trim().max(200).allow(''),
     status: Joi.string().valid(...statuses),
-    priority: Joi.string().valid(...priorities)
+    priority: Joi.string().valid(...priorities),
+    sortBy: Joi.string()
+        .valid('createdAt', 'updatedAt', 'ticketNumber', 'title', 'status', 'priority')
+        .default('createdAt'),
+    sortOrder: Joi.string().uppercase().valid('ASC', 'DESC').default('DESC')
 }).unknown(false);
 
 const ticketIdSchema = Joi.number().integer().positive().required();

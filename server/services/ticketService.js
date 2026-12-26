@@ -10,9 +10,14 @@ const {
     TicketAssignment,
     TicketCategory,
     TicketComment,
+    TicketEscalation,
     TicketStatusHistory,
+    TicketSurvey,
     User
 } = require('../models');
+const notificationService = require('./notificationService');
+const slaService = require('./slaService');
+const auditLogService = require('./auditLogService');
 
 const staffRoles = ['Technician', 'Team Lead', 'Admin'];
 const statusTransitions = {
@@ -83,6 +88,22 @@ const getVisibleTicketWhere = async (user, transaction) => {
                 clauses.push({ id: { [Op.in]: ticketIds } });
             }
         }
+
+        const activeAssignments = await TicketAssignment.findAll({
+            where: { unassignedAt: null },
+            attributes: ['ticketId'],
+            raw: true,
+            transaction
+        });
+        const activeTicketIds = [...new Set(
+            activeAssignments.map((assignment) => assignment.ticketId)
+        )];
+        clauses.push({
+            [Op.and]: [
+                { id: { [Op.notIn]: activeTicketIds.length ? activeTicketIds : [0] } },
+                { status: { [Op.in]: ['Open', 'Reopened'] } }
+            ]
+        });
     }
 
     return clauses.length ? { [Op.or]: clauses } : { id: null };
@@ -141,7 +162,12 @@ const getTicketForUser = async (ticketId, user, transaction) => {
 
     const isTechnician = userHasRole(user, 'Technician')
         && await isAssignedTechnician(ticketId, user.id, transaction);
-    const isTeamLead = await isTeamLeadForTicket(ticketId, user, transaction);
+    const isTeamLead = await isTeamLeadForTicket(
+        ticketId,
+        user,
+        transaction,
+        ['Open', 'Reopened'].includes(ticket.status)
+    );
 
     if (!isTechnician && !isTeamLead) {
         throw httpError(403, 'You do not have permission to access this ticket.');
@@ -149,6 +175,10 @@ const getTicketForUser = async (ticketId, user, transaction) => {
 
     return ticket;
 };
+
+const ensureTicketAccess = (user, ticketId, transaction) => (
+    getTicketForUser(ticketId, user, transaction)
+);
 
 const ensureCategory = async (categoryId, transaction) => {
     const category = await TicketCategory.findOne({
@@ -214,6 +244,10 @@ const createTicket = async (user, input) => {
                     categoryId: input.categoryId,
                     assetId: input.assetId || null
                 }, { transaction });
+                const deadlines = await slaService.getTicketDeadlines(ticket, transaction);
+                if (deadlines.responseDueAt || deadlines.resolutionDueAt) {
+                    await ticket.update(deadlines, { transaction });
+                }
 
                 await TicketStatusHistory.create({
                     ticketId: ticket.id,
@@ -222,8 +256,31 @@ const createTicket = async (user, input) => {
                     changedBy: user.id,
                     note: 'Ticket created.'
                 }, { transaction });
+                await auditLogService.writeAuditLog({
+                    userId: user.id,
+                    action: 'TICKET_CREATED',
+                    entityType: 'Ticket',
+                    entityId: ticket.id,
+                    newValues: {
+                        status: ticket.status,
+                        priority: ticket.priority,
+                        categoryId: ticket.categoryId,
+                        assetId: ticket.assetId
+                    },
+                    transaction
+                });
 
-                return ticket.get({ plain: true });
+                await notificationService.createNotificationsForRoles(
+                    ['Team Lead', 'Admin'],
+                    {
+                        title: `New ticket ${ticket.ticketNumber}`,
+                        message: `${user.fullName} created a new ticket: ${ticket.title}`,
+                        excludeUserIds: [user.id]
+                    },
+                    transaction
+                );
+
+                return slaService.addSlaStatus(ticket.get({ plain: true }));
             });
         } catch (error) {
             if (error.name !== 'SequelizeUniqueConstraintError' || attempt === 2) {
@@ -253,6 +310,8 @@ const listTickets = async (user, query) => {
         ];
     }
 
+    const sortBy = query.sortBy || 'createdAt';
+    const sortOrder = query.sortOrder === 'ASC' ? 'ASC' : 'DESC';
     const { count, rows } = await Ticket.findAndCountAll({
         where: { [Op.and]: [visibilityWhere, filters] },
         include: [
@@ -273,14 +332,14 @@ const listTickets = async (user, query) => {
                 ]
             }
         ],
-        order: [['createdAt', 'DESC'], ['id', 'DESC']],
+        order: [[sortBy, sortOrder], ['id', sortOrder]],
         limit: query.limit,
         offset: (query.page - 1) * query.limit,
         distinct: true
     });
 
     return {
-        tickets: rows.map((ticket) => ticket.get({ plain: true })),
+        tickets: rows.map((ticket) => slaService.addSlaStatus(ticket.get({ plain: true }))),
         pagination: {
             page: query.page,
             limit: query.limit,
@@ -291,8 +350,11 @@ const listTickets = async (user, query) => {
 };
 
 const getTicket = async (user, ticketId) => {
-    await getTicketForUser(ticketId, user);
+    const accessibleTicket = await getTicketForUser(ticketId, user);
     const canViewInternalComments = canHandleInternalNotes(user);
+    const canViewSurvey = accessibleTicket.requesterId === user.id
+        || userHasRole(user, 'Admin')
+        || userHasRole(user, 'Team Lead');
     const commentInclude = {
         model: TicketComment,
         as: 'comments',
@@ -336,12 +398,24 @@ const getTicket = async (user, ticketId) => {
                     { model: User, as: 'assignedByUser', attributes: ['id', 'fullName'] }
                 ]
             },
-            commentInclude
+            commentInclude,
+            ...(staffRoles.some((role) => userHasRole(user, role)) ? [{
+                model: TicketEscalation,
+                as: 'escalations',
+                attributes: ['id', 'reason', 'escalationLevel', 'escalatedAt', 'resolvedAt'],
+                required: false
+            }] : []),
+            ...(canViewSurvey ? [{
+                model: TicketSurvey,
+                as: 'survey',
+                attributes: ['id', 'ticketId', 'requesterId', 'rating', 'feedback', 'submittedAt'],
+                required: false
+            }] : [])
         ],
         order: [[{ model: TicketComment, as: 'comments' }, 'createdAt', 'ASC']]
     });
 
-    return ticket.get({ plain: true });
+    return slaService.addSlaStatus(ticket.get({ plain: true }));
 };
 
 const updateTicket = async (user, ticketId, input) => sequelize.transaction(async (transaction) => {
@@ -363,7 +437,29 @@ const updateTicket = async (user, ticketId, input) => sequelize.transaction(asyn
         await ensureAsset(input.assetId, transaction);
     }
 
+    const changedFields = Object.keys(input);
+    const oldValues = {
+        status: ticket.status,
+        priority: ticket.priority,
+        categoryId: ticket.categoryId,
+        assetId: ticket.assetId
+    };
     await ticket.update(input, { transaction });
+    await auditLogService.writeAuditLog({
+        userId: user.id,
+        action: 'TICKET_UPDATED',
+        entityType: 'Ticket',
+        entityId: ticket.id,
+        oldValues: { ...oldValues, changedFields },
+        newValues: {
+            status: ticket.status,
+            priority: ticket.priority,
+            categoryId: ticket.categoryId,
+            assetId: ticket.assetId,
+            changedFields
+        },
+        transaction
+    });
     return ticket.get({ plain: true });
 });
 
@@ -474,11 +570,35 @@ const assignTicket = async (user, ticketId, input) => sequelize.transaction(asyn
         }, { transaction });
     }
 
+    const recipients = [ticket.requesterId, input.technicianId]
+        .filter((userId) => userId && userId !== user.id);
+    await notificationService.createNotificationsForUsers(
+        recipients,
+        {
+            title: `Ticket ${ticket.ticketNumber} assigned`,
+            message: `${user.fullName} assigned ticket "${ticket.title}" to support staff.`
+        },
+        transaction
+    );
+
     const assignmentWithDetails = await TicketAssignment.findByPk(assignment.id, {
         include: [
             { model: SupportTeam, as: 'team', attributes: ['id', 'name'] },
             { model: User, as: 'technician', attributes: ['id', 'fullName', 'email'] }
         ],
+        transaction
+    });
+
+    await auditLogService.writeAuditLog({
+        userId: user.id,
+        action: 'TICKET_ASSIGNED',
+        entityType: 'Ticket',
+        entityId: ticket.id,
+        newValues: {
+            assignmentId: assignment.id,
+            teamId: assignment.teamId,
+            technicianId: assignment.technicianId
+        },
         transaction
     });
 
@@ -524,12 +644,44 @@ const updateTicketStatus = async (user, ticketId, newStatus) => sequelize.transa
         newStatus,
         changedBy: user.id
     }, { transaction });
+    await auditLogService.writeAuditLog({
+        userId: user.id,
+        action: 'TICKET_STATUS_CHANGED',
+        entityType: 'Ticket',
+        entityId: ticket.id,
+        oldValues: { status: oldStatus },
+        newValues: { status: newStatus },
+        transaction
+    });
+    if (newStatus === 'Resolved' || newStatus === 'Closed') {
+        await TicketEscalation.update({ resolvedAt: new Date() }, {
+            where: { ticketId, resolvedAt: null },
+            transaction
+        });
+    }
+
+    const activeAssignment = await TicketAssignment.findOne({
+        where: { ticketId, unassignedAt: null, technicianId: { [Op.ne]: null } },
+        attributes: ['technicianId'],
+        raw: true,
+        transaction
+    });
+    const recipients = [ticket.requesterId, activeAssignment && activeAssignment.technicianId]
+        .filter((userId) => userId && userId !== user.id);
+    await notificationService.createNotificationsForUsers(
+        recipients,
+        {
+            title: `Ticket ${ticket.ticketNumber} status updated`,
+            message: `Ticket "${ticket.title}" status changed from ${oldStatus} to ${newStatus}.`
+        },
+        transaction
+    );
 
     return ticket.get({ plain: true });
 });
 
-const addComment = async (user, ticketId, input) => {
-    await getTicketForUser(ticketId, user);
+const addComment = async (user, ticketId, input) => sequelize.transaction(async (transaction) => {
+    const ticket = await getTicketForUser(ticketId, user, transaction);
 
     if (input.isInternal && !canHandleInternalNotes(user)) {
         throw httpError(403, 'Only support staff can add internal notes.');
@@ -540,10 +692,40 @@ const addComment = async (user, ticketId, input) => {
         userId: user.id,
         message: input.message,
         isInternal: Boolean(input.isInternal)
+    }, { transaction });
+
+    if (
+        !input.isInternal
+        && staffRoles.some((role) => userHasRole(user, role))
+        && !ticket.firstResponseAt
+    ) {
+        await ticket.update({ firstResponseAt: new Date() }, { transaction });
+    }
+
+    const activeAssignment = await TicketAssignment.findOne({
+        where: { ticketId, unassignedAt: null, technicianId: { [Op.ne]: null } },
+        attributes: ['technicianId'],
+        raw: true,
+        transaction
     });
+    let recipientId = null;
+    if (input.isInternal) {
+        recipientId = activeAssignment && activeAssignment.technicianId;
+    } else if (ticket.requesterId === user.id) {
+        recipientId = activeAssignment && activeAssignment.technicianId;
+    } else {
+        recipientId = ticket.requesterId;
+    }
+    if (recipientId && recipientId !== user.id) {
+        await notificationService.createNotification({
+            userId: recipientId,
+            title: `New comment on ticket ${ticket.ticketNumber}`,
+            message: `${user.fullName} added a comment to "${ticket.title}".`
+        }, transaction);
+    }
 
     return comment.get({ plain: true });
-};
+});
 
 const getTicketHistory = async (user, ticketId) => {
     await getTicketForUser(ticketId, user);
@@ -568,5 +750,7 @@ module.exports = {
     assignTicket,
     updateTicketStatus,
     addComment,
-    getTicketHistory
+    getTicketHistory,
+    ensureTicketAccess,
+    getVisibleTicketWhere
 };

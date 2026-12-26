@@ -14,7 +14,7 @@ module.exports = (sequelize) => {
         title: { type: DataTypes.STRING(200), allowNull: false },
         description: { type: DataTypes.TEXT, allowNull: false },
         status: {
-            type: DataTypes.ENUM('Pending', 'Approved', 'Rejected', 'Fulfilled'),
+            type: DataTypes.ENUM('Pending', 'Approved', 'Rejected', 'Fulfilled', 'Cancelled'),
             defaultValue: 'Pending'
         }
     }, { ...common, tableName: 'service_requests' });

@@ -31,6 +31,7 @@ module.exports = (sequelize) => {
         categoryId: { type: DataTypes.INTEGER, allowNull: false },
         assetId: { type: DataTypes.INTEGER, allowNull: true },
         firstResponseAt: DataTypes.DATE,
+        responseDueAt: DataTypes.DATE,
         resolutionDueAt: DataTypes.DATE,
         resolvedAt: DataTypes.DATE,
         closedAt: DataTypes.DATE

@@ -3,6 +3,7 @@ const Joi = require('joi');
 const jwt = require('jsonwebtoken');
 const { sequelize, Role, User, UserRole } = require('../models');
 const toSafeUserProfile = require('../utils/toSafeUserProfile');
+const auditLogService = require('../services/auditLogService');
 
 const loginSchema = Joi.object({
     email: Joi.string().trim().email().max(150).lowercase().required(),
@@ -74,7 +75,8 @@ const register = async (req, res, next) => {
                 fullName: value.fullName,
                 email: value.email,
                 passwordHash,
-                phone: value.phone || null
+                phone: value.phone || null,
+                registrationStatus: 'Pending'
             }, { transaction });
 
             await UserRole.create({
@@ -82,12 +84,23 @@ const register = async (req, res, next) => {
                 roleId: employeeRole.id
             }, { transaction });
 
+            await auditLogService.writeAuditLog({
+                userId: user.id,
+                action: 'USER_REGISTERED',
+                entityType: 'User',
+                entityId: user.id,
+                newValues: { registrationStatus: user.registrationStatus },
+                ipAddress: req.ip || (req.socket && req.socket.remoteAddress),
+                transaction
+            });
+
             return {
                 id: user.id,
                 fullName: user.fullName,
                 email: user.email,
                 phone: user.phone,
                 isActive: user.isActive,
+                registrationStatus: user.registrationStatus,
                 createdAt: user.createdAt
             };
         });
@@ -147,7 +160,16 @@ const login = async (req, res, next) => {
     try {
         const user = await User.findOne({
             where: { email: value.email },
-            attributes: ['id', 'fullName', 'email', 'passwordHash', 'phone', 'isActive', 'createdAt'],
+            attributes: [
+                'id',
+                'fullName',
+                'email',
+                'passwordHash',
+                'phone',
+                'isActive',
+                'registrationStatus',
+                'createdAt'
+            ],
             include: [{
                 model: Role,
                 as: 'roles',
@@ -160,6 +182,14 @@ const login = async (req, res, next) => {
             return res.status(401).json({
                 success: false,
                 message: 'Invalid email or password.'
+            });
+        }
+
+        if (user.registrationStatus === 'Pending') {
+            return res.status(403).json({
+                success: false,
+                code: 'ACCOUNT_PENDING_APPROVAL',
+                message: 'Your account is awaiting administrator approval.'
             });
         }
 
@@ -185,6 +215,14 @@ const login = async (req, res, next) => {
             roles: safeUser.roles.map((role) => role.name)
         }, jwtSecret, {
             expiresIn: process.env.JWT_EXPIRES_IN || '1h'
+        });
+        await auditLogService.writeAuditLog({
+            userId: user.id,
+            action: 'USER_LOGIN',
+            entityType: 'User',
+            entityId: user.id,
+            newValues: { outcome: 'success' },
+            ipAddress: req.ip || (req.socket && req.socket.remoteAddress)
         });
 
         return res.status(200).json({
